@@ -47,6 +47,7 @@ struct Envelope {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Complete,
+    SlowLoad,
     Live,
     Transient,
     Reject,
@@ -216,6 +217,9 @@ async fn receiver_at(
                         if mode == Mode::HoldLoad {
                             continue;
                         }
+                        if mode == Mode::SlowLoad {
+                            tokio::time::sleep(Duration::from_secs(11)).await;
+                        }
                         if mode == Mode::Transient {
                             json!({"type":"MEDIA_STATUS","status":[{"mediaSessionId":0,"playerState":"IDLE"}]})
                         } else {
@@ -267,6 +271,7 @@ async fn receiver_at(
                             state = if matches!(
                                 mode,
                                 Mode::Complete
+                                    | Mode::SlowLoad
                                     | Mode::MissingSubtitles
                                     | Mode::ForeignFinished
                                     | Mode::ZeroFinished
@@ -424,6 +429,33 @@ async fn receiver_at(
         log
     });
     (address, task)
+}
+
+#[tokio::test]
+async fn cast_can_start_after_a_slow_load_reply() {
+    let directory = tempfile::tempdir().unwrap();
+    let video = directory.path().join("movie.mp4");
+    fs::write(&video, "original bytes").unwrap();
+    let (address, receiver) = receiver(Mode::SlowLoad, Arc::new(AtomicBool::new(false))).await;
+    let mut request = CastRequest::new(video);
+    request.subtitle_offset_directory = Some(directory.path().join("test-offsets"));
+    request.inhibit_sleep = false;
+    request.subtitles = werp_core::subtitles::Request::Off;
+    request.save_position = false;
+    request.target = Some(Target::Host(address));
+    request.probe.executable = fake_probe(directory.path(), include_str!("fixtures/h264.json"));
+    let (progress, updates) = watch::channel(SessionState::default());
+    tokio::time::timeout(Duration::from_secs(16), async {
+        session::run(request, progress, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(updates.borrow().phase, Phase::Completed);
+        let log = receiver.await.unwrap();
+        assert_eq!(log.loads, 1);
+        assert!(log.stops.is_empty());
+    })
+    .await
+    .expect("cast with a slow LOAD reply did not complete");
 }
 
 #[tokio::test]

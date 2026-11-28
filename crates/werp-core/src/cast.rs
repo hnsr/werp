@@ -15,6 +15,7 @@ const MEDIA: &str = "urn:x-cast:com.google.cast.media";
 const CONNECTION: &str = "urn:x-cast:com.google.cast.tp.connection";
 const DEFAULT_RECEIVER: &str = "CC1AD845";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const STARTUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,7 +71,8 @@ impl CastSession {
         let client = bounded(cancel, REQUEST_TIMEOUT, async {
             CastClient::builder(address.ip().to_string(), address.port())
                 .auto_reconnect(false)
-                .request_timeout(REQUEST_TIMEOUT)
+                // The transport uses one timeout for all requests.
+                .request_timeout(STARTUP_REQUEST_TIMEOUT)
                 .verify_tls(false)
                 .connect()
                 .await
@@ -93,7 +95,11 @@ impl CastSession {
         payload: Value,
         cancel: &CancellationToken,
     ) -> Result<Value, WerpError> {
-        bounded(cancel, REQUEST_TIMEOUT, async {
+        let timeout = match payload["type"].as_str() {
+            Some("LAUNCH" | "LOAD") => STARTUP_REQUEST_TIMEOUT,
+            _ => REQUEST_TIMEOUT,
+        };
+        bounded(cancel, timeout, async {
             let response = self
                 .client
                 .send_raw(namespace, destination, payload)
