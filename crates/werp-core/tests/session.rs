@@ -28,6 +28,8 @@ use werp_core::{
     session::{self, CastRequest, Phase, SessionState, Target},
 };
 
+const SLOW_REPLY_DELAY: Duration = Duration::from_secs(22);
+
 #[derive(Clone, PartialEq, Message)]
 struct Envelope {
     #[prost(int32, required, tag = "1")]
@@ -48,6 +50,8 @@ struct Envelope {
 enum Mode {
     Complete,
     SlowLoad,
+    SlowMediaStatus,
+    SlowTrackActivation,
     Live,
     Transient,
     Reject,
@@ -218,12 +222,17 @@ async fn receiver_at(
                             continue;
                         }
                         if mode == Mode::SlowLoad {
-                            tokio::time::sleep(Duration::from_secs(11)).await;
+                            tokio::time::sleep(SLOW_REPLY_DELAY).await;
                         }
                         if mode == Mode::Transient {
                             json!({"type":"MEDIA_STATUS","status":[{"mediaSessionId":0,"playerState":"IDLE"}]})
                         } else {
-                            json!({"type":"MEDIA_STATUS","status":[status(&log.url,state,tracks)]})
+                            let initial_state = if mode == Mode::SlowMediaStatus {
+                                "BUFFERING"
+                            } else {
+                                state
+                            };
+                            json!({"type":"MEDIA_STATUS","status":[status(&log.url,initial_state,tracks)]})
                         }
                     }
                 }
@@ -244,6 +253,9 @@ async fn receiver_at(
                         json!({"type":"RECEIVER_STATUS","status":{"applications":applications,"volume":{"level":1.0,"muted":false}}})
                     } else {
                         log.polls += 1;
+                        if mode == Mode::SlowMediaStatus && log.polls == 1 {
+                            tokio::time::sleep(SLOW_REPLY_DELAY).await;
+                        }
                         if matches!(mode, Mode::MediaErrorAppGone | Mode::MediaErrorAppRunning)
                             && log.polls == 1
                         {
@@ -272,12 +284,14 @@ async fn receiver_at(
                                 mode,
                                 Mode::Complete
                                     | Mode::SlowLoad
+                                    | Mode::SlowTrackActivation
                                     | Mode::MissingSubtitles
                                     | Mode::ForeignFinished
                                     | Mode::ZeroFinished
                                     | Mode::ForeignClose
                                     | Mode::BufferingAppRunning
                             ) || (mode == Mode::Transient && log.polls >= 4)
+                                || (mode == Mode::SlowMediaStatus && log.polls > 1)
                             {
                                 "IDLE"
                             } else if mode == Mode::Transient && log.polls == 2 {
@@ -297,6 +311,9 @@ async fn receiver_at(
                 }
                 "EDIT_TRACKS_INFO" => {
                     log.track_commands += 1;
+                    if mode == Mode::SlowTrackActivation {
+                        tokio::time::sleep(SLOW_REPLY_DELAY).await;
+                    }
                     if mode == Mode::RejectTracks {
                         json!({"type":"INVALID_REQUEST","reason":"text track rejected"})
                     } else {
@@ -433,29 +450,53 @@ async fn receiver_at(
 
 #[tokio::test]
 async fn cast_can_start_after_a_slow_load_reply() {
+    assert_cast_completes_after_delayed_reply(Mode::SlowLoad).await;
+}
+
+#[tokio::test]
+async fn cast_can_start_after_a_slow_media_status_reply() {
+    assert_cast_completes_after_delayed_reply(Mode::SlowMediaStatus).await;
+}
+
+#[tokio::test]
+async fn cast_can_start_after_a_slow_track_activation_reply() {
+    assert_cast_completes_after_delayed_reply(Mode::SlowTrackActivation).await;
+}
+
+async fn assert_cast_completes_after_delayed_reply(mode: Mode) {
     let directory = tempfile::tempdir().unwrap();
     let video = directory.path().join("movie.mp4");
     fs::write(&video, "original bytes").unwrap();
-    let (address, receiver) = receiver(Mode::SlowLoad, Arc::new(AtomicBool::new(false))).await;
+    let (address, receiver) = receiver(mode, Arc::new(AtomicBool::new(false))).await;
     let mut request = CastRequest::new(video);
     request.subtitle_offset_directory = Some(directory.path().join("test-offsets"));
     request.inhibit_sleep = false;
-    request.subtitles = werp_core::subtitles::Request::Off;
+    request.subtitles = if mode == Mode::SlowTrackActivation {
+        let captions = directory.path().join("captions.vtt");
+        fs::write(&captions, "WEBVTT\n\n00:00.000 --> 00:02.000\nHello\n").unwrap();
+        werp_core::subtitles::Request::External(captions)
+    } else {
+        werp_core::subtitles::Request::Off
+    };
     request.save_position = false;
     request.target = Some(Target::Host(address));
     request.probe.executable = fake_probe(directory.path(), include_str!("fixtures/h264.json"));
     let (progress, updates) = watch::channel(SessionState::default());
-    tokio::time::timeout(Duration::from_secs(16), async {
+    tokio::time::timeout(SLOW_REPLY_DELAY + Duration::from_secs(5), async {
         session::run(request, progress, &CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(updates.borrow().phase, Phase::Completed);
         let log = receiver.await.unwrap();
         assert_eq!(log.loads, 1);
+        assert_eq!(
+            log.track_commands,
+            usize::from(mode == Mode::SlowTrackActivation)
+        );
         assert!(log.stops.is_empty());
     })
     .await
-    .expect("cast with a slow LOAD reply did not complete");
+    .expect("cast with a slow reply did not complete");
 }
 
 #[tokio::test]
@@ -896,11 +937,12 @@ async fn session_covers_completion_transient_idle_errors_takeover_and_cancellati
                 }
             }
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(12), async {
+        let deadline = if mode == Mode::Disconnect { 3 } else { 12 };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(deadline), async {
             tokio::join!(session::run(request, progress, &token), controller)
         })
         .await
-        .expect("session did not terminate");
+        .unwrap_or_else(|_| panic!("session did not terminate in {mode:?}"));
         let final_phase = updates.borrow().phase;
         let log = tokio::time::timeout(Duration::from_secs(3), receiver)
             .await

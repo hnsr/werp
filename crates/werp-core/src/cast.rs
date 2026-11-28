@@ -14,8 +14,7 @@ const RECEIVER: &str = "urn:x-cast:com.google.cast.receiver";
 const MEDIA: &str = "urn:x-cast:com.google.cast.media";
 const CONNECTION: &str = "urn:x-cast:com.google.cast.tp.connection";
 const DEFAULT_RECEIVER: &str = "CC1AD845";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const STARTUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,16 +44,23 @@ pub struct CastSession {
     loaded_metadata: Option<(String, String)>,
 }
 
-pub(crate) async fn bounded<T>(
+async fn bounded<T>(
     cancel: &CancellationToken,
     timeout: Duration,
-    operation: impl Future<Output = Result<T, WerpError>>,
+    name: &str,
+    operation: impl Future<Output = Result<T, oxicast::Error>>,
 ) -> Result<T, WerpError> {
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(WerpError::Cancelled),
-        result = tokio::time::timeout(timeout, operation) =>
-            result.map_err(|_| WerpError::Cast(format!("operation timed out after {timeout:?}")))?,
+        _ = cancel.cancelled() => return Err(WerpError::Cancelled),
+        result = tokio::time::timeout(timeout, operation) => result,
+    };
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(oxicast::Error::Timeout(_))) | Err(_) => Err(WerpError::Cast(format!(
+            "{name} timed out after {timeout:?}"
+        ))),
+        Ok(Err(error)) => Err(cast_error(error)),
     }
 }
 
@@ -68,16 +74,17 @@ impl CastSession {
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
-        let client = bounded(cancel, REQUEST_TIMEOUT, async {
-            CastClient::builder(address.ip().to_string(), address.port())
-                .auto_reconnect(false)
-                // The transport uses one timeout for all requests.
-                .request_timeout(STARTUP_REQUEST_TIMEOUT)
-                .verify_tls(false)
-                .connect()
-                .await
-                .map_err(cast_error)
-        })
+        let builder = CastClient::builder(address.ip().to_string(), address.port())
+            .auto_reconnect(false)
+            .request_timeout(REQUEST_TIMEOUT)
+            .heartbeat_timeout(REQUEST_TIMEOUT)
+            .verify_tls(false);
+        let client = bounded(
+            cancel,
+            REQUEST_TIMEOUT,
+            "Receiver connection",
+            builder.connect(),
+        )
         .await?;
         Ok(Self {
             client,
@@ -95,20 +102,24 @@ impl CastSession {
         payload: Value,
         cancel: &CancellationToken,
     ) -> Result<Value, WerpError> {
-        let timeout = match payload["type"].as_str() {
-            Some("LAUNCH" | "LOAD") => STARTUP_REQUEST_TIMEOUT,
-            _ => REQUEST_TIMEOUT,
+        let channel = if namespace == RECEIVER {
+            "Receiver"
+        } else {
+            "Media"
         };
-        bounded(cancel, timeout, async {
-            let response = self
-                .client
-                .send_raw(namespace, destination, payload)
-                .await
-                .map_err(cast_error)?;
-            check_response(&response)?;
-            Ok(response)
+        let name = format!(
+            "{channel} {}",
+            payload["type"].as_str().unwrap_or("request")
+        );
+        let response = bounded(cancel, REQUEST_TIMEOUT, &name, async {
+            if !self.client.is_connected() {
+                return Err(oxicast::Error::Disconnected);
+            }
+            self.client.send_raw(namespace, destination, payload).await
         })
-        .await
+        .await?;
+        check_response(&response)?;
+        Ok(response)
     }
 
     pub async fn launch(&mut self, cancel: &CancellationToken) -> Result<(), WerpError> {
@@ -132,27 +143,27 @@ impl CastSession {
                     let app: Application = serde_json::from_value(value.clone())
                         .map_err(|e| WerpError::Cast(e.to_string()))?;
                     if app.app_id == DEFAULT_RECEIVER {
-                        bounded(cancel, REQUEST_TIMEOUT, async {
-                            self.client
-                                .send_raw_no_reply(
-                                    CONNECTION,
-                                    &app.transport_id,
-                                    json!({"type":"CONNECT", "origin":{}}),
-                                )
-                                .await
-                                .map_err(cast_error)
-                        })
+                        bounded(
+                            cancel,
+                            REQUEST_TIMEOUT,
+                            "Receiver app connection",
+                            self.client.send_raw_no_reply(
+                                CONNECTION,
+                                &app.transport_id,
+                                json!({"type":"CONNECT", "origin":{}}),
+                            ),
+                        )
                         .await?;
                         self.app = Some(app);
                         return Ok(());
                     }
                 }
             }
-            bounded(cancel, Duration::from_secs(2), async {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                Ok(())
-            })
-            .await?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(WerpError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
             response = self
                 .request(RECEIVER, "receiver-0", json!({"type":"GET_STATUS"}), cancel)
                 .await?;
@@ -665,18 +676,24 @@ mod tests {
             token.cancel();
         };
         let (result, ()) = tokio::join!(
-            bounded::<()>(&token, Duration::from_secs(1), std::future::pending()),
+            bounded::<()>(
+                &token,
+                Duration::from_secs(1),
+                "Media GET_STATUS",
+                std::future::pending()
+            ),
             cancel
         );
         assert!(matches!(result, Err(WerpError::Cancelled)));
+        let result = bounded::<()>(
+            &CancellationToken::new(),
+            Duration::from_millis(10),
+            "Media GET_STATUS",
+            std::future::pending(),
+        )
+        .await;
         assert!(
-            bounded::<()>(
-                &CancellationToken::new(),
-                Duration::from_millis(10),
-                std::future::pending()
-            )
-            .await
-            .is_err()
+            matches!(result, Err(WerpError::Cast(message)) if message == "Media GET_STATUS timed out after 10ms")
         );
     }
 }

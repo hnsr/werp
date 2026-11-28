@@ -24,9 +24,10 @@ Werp explicitly supplies WebVTT track metadata and activates track ID 1.
 
 - Automatic reconnection is disabled. Connection loss fails clearly; playback
   is never silently restarted.
-- Receiver launch and media-load requests have 15-second bounds. Connection and
-  other requests have ten-second bounds. Callers cancel and await, then
-  explicitly close the session.
+- The Cast connection and requests have 30-second bounds. The heartbeat allows
+  30 seconds without receiver traffic. Timeout errors name the connection or
+  request that stalled. Callers cancel and await, then explicitly close the
+  session.
 - Werp stores its original receiver transport/session, media ID, and unique
   content URL. Cleanup checks those before STOP, with a two-second remote deadline.
   Local shutdown runs even if the receiver cannot be reached.

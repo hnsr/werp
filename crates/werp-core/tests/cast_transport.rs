@@ -143,12 +143,14 @@ async fn unreachable_endpoint_and_stalled_handshake_fail_within_deadline() {
         socket.read_to_end(&mut bytes).await.unwrap();
         assert!(!bytes.is_empty());
     };
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(12), async {
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(32), async {
         tokio::join!(CastSession::connect(address, &token), server)
     })
     .await
     .expect("connect deadline did not close the socket");
-    assert!(matches!(result, Err(WerpError::Cast(message)) if message.contains("timed out")));
+    assert!(
+        matches!(result, Err(WerpError::Cast(message)) if message == "Receiver connection timed out after 30s")
+    );
 }
 
 #[tokio::test]
