@@ -38,6 +38,8 @@ pub struct Device {
 pub struct PlaybackPolicy {
     pub allow_hevc: bool,
     pub allow_aac_surround: bool,
+    #[serde(default)]
+    pub retry_aac_surround_as_stereo: bool,
     pub h264_max_level: u8,
     pub h264_max_fps: u16,
 }
@@ -156,6 +158,7 @@ impl Database {
                         playback: PlaybackPolicy {
                             allow_hevc: false,
                             allow_aac_surround: false,
+                            retry_aac_surround_as_stereo: false,
                             h264_max_level: 41,
                             h264_max_fps: 30,
                         },
@@ -187,6 +190,9 @@ impl Database {
             }
             if let Some(value) = entry.playback.allow_aac_surround {
                 device.playback.allow_aac_surround = value;
+            }
+            if let Some(value) = entry.playback.retry_aac_surround_as_stereo {
+                device.playback.retry_aac_surround_as_stereo = value;
             }
             if let Some(value) = entry.playback.h264_max_level {
                 device.playback.h264_max_level = value;
@@ -244,6 +250,7 @@ struct DeviceOverride {
 struct PlaybackOverride {
     allow_hevc: Option<bool>,
     allow_aac_surround: Option<bool>,
+    retry_aac_surround_as_stereo: Option<bool>,
     h264_max_level: Option<u8>,
     h264_max_fps: Option<u16>,
 }

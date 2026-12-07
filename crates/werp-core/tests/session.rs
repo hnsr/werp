@@ -76,6 +76,23 @@ enum Mode {
     BufferingAppGone,
     EmptyAppGone,
     BufferingAppRunning,
+    SurroundStartupError,
+    SurroundStartupErrorTwice,
+    SurroundStartupErrorThenTakeover,
+    SurroundTrackEditError,
+}
+
+impl Mode {
+    fn startup_error(self, loads: usize) -> bool {
+        self == Self::SurroundStartupErrorTwice
+            || (loads == 1
+                && matches!(
+                    self,
+                    Self::SurroundStartupError
+                        | Self::SurroundStartupErrorThenTakeover
+                        | Self::SurroundTrackEditError
+                ))
+    }
 }
 
 #[derive(Default, Debug)]
@@ -227,7 +244,10 @@ async fn receiver_at(
                         if mode == Mode::Transient {
                             json!({"type":"MEDIA_STATUS","status":[{"mediaSessionId":0,"playerState":"IDLE"}]})
                         } else {
-                            let initial_state = if mode == Mode::SlowMediaStatus {
+                            let initial_state = if mode == Mode::SlowMediaStatus
+                                || (mode.startup_error(log.loads)
+                                    && mode != Mode::SurroundTrackEditError)
+                            {
                                 "BUFFERING"
                             } else {
                                 state
@@ -266,10 +286,16 @@ async fn receiver_at(
                             json!({"type":"MEDIA_STATUS","status":[status(&log.url,"BUFFERING",tracks)]})
                         } else if mode == Mode::EmptyAppGone {
                             json!({"type":"MEDIA_STATUS","status":[]})
-                        } else if mode == Mode::Takeover {
+                        } else if mode == Mode::Takeover
+                            || (mode == Mode::SurroundStartupErrorThenTakeover && log.polls > 1)
+                        {
                             let mut foreign = status("another-sender", "PLAYING", false);
                             foreign["mediaSessionId"] = json!(99);
                             json!({"type":"MEDIA_STATUS","status":[foreign]})
+                        } else if mode.startup_error(log.loads) {
+                            let mut entry = status(&log.url, "IDLE", tracks);
+                            entry["idleReason"] = json!("ERROR");
+                            json!({"type":"MEDIA_STATUS","status":[entry]})
                         } else if matches!(
                             mode,
                             Mode::BroadcastFinished
@@ -290,6 +316,8 @@ async fn receiver_at(
                                     | Mode::ZeroFinished
                                     | Mode::ForeignClose
                                     | Mode::BufferingAppRunning
+                                    | Mode::SurroundStartupError
+                                    | Mode::SurroundTrackEditError
                             ) || (mode == Mode::Transient && log.polls >= 4)
                                 || (mode == Mode::SlowMediaStatus && log.polls > 1)
                             {
@@ -316,6 +344,8 @@ async fn receiver_at(
                     }
                     if mode == Mode::RejectTracks {
                         json!({"type":"INVALID_REQUEST","reason":"text track rejected"})
+                    } else if mode == Mode::SurroundTrackEditError && log.loads == 1 {
+                        json!({"type":"INVALID_REQUEST","reason":"INVALID_MEDIA_SESSION_ID"})
                     } else {
                         json!({"type":"MEDIA_STATUS","status":[status(&log.url,state,tracks)]})
                     }
@@ -663,6 +693,138 @@ fn fake_probe(directory: &Path, metadata: &str) -> PathBuf {
     fs::write(directory.join("fake ffprobe.json"), metadata).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
     program
+}
+
+#[tokio::test]
+async fn kpn_surround_startup_error_retries_once_with_stereo_and_keeps_subtitles() {
+    for (receiver_mode, cast_mode, loads, tracks, expected_error) in [
+        (Mode::Complete, PlaybackMode::Auto, 1, 1, None),
+        (Mode::SurroundStartupError, PlaybackMode::Auto, 2, 1, None),
+        (Mode::SurroundTrackEditError, PlaybackMode::Auto, 2, 2, None),
+        (
+            Mode::SurroundStartupError,
+            PlaybackMode::Direct,
+            1,
+            1,
+            Some("playback ended: ERROR"),
+        ),
+        (
+            Mode::SurroundStartupErrorTwice,
+            PlaybackMode::Auto,
+            2,
+            1,
+            Some("playback ended: ERROR"),
+        ),
+        (
+            Mode::SurroundStartupErrorThenTakeover,
+            PlaybackMode::Auto,
+            1,
+            0,
+            Some("no longer idle"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("surround.mp4");
+        fs::write(&source, "original surround").unwrap();
+        let subtitle = dir.path().join("captions.vtt");
+        fs::write(&subtitle, "WEBVTT\n\n00:00.000 --> 00:10.000\nHello\n").unwrap();
+        let hevc = include_str!("fixtures/hevc.json");
+        let probe = fake_probe(dir.path(), hevc);
+        fs::write(
+            &probe,
+            "#!/bin/sh\nfor path do :; done\ncase \"$path\" in */video.mp4) cat \"$0.stereo\";; *) cat \"$0.json\";; esac\n",
+        )
+        .unwrap();
+        let mut stereo: Value = serde_json::from_str(hevc).unwrap();
+        stereo["streams"][1]["channels"] = json!(2);
+        fs::write(dir.path().join("fake ffprobe.stereo"), stereo.to_string()).unwrap();
+        let encoder = dir.path().join("encoder");
+        fs::write(
+            &encoder,
+            r#"#!/bin/sh
+set -eu
+if [ "$2" = "-encoders" ]; then
+    printf ' A..... aac\n'
+    exit
+fi
+case " $* " in
+    *" -c:v copy "*" -ac 2 "*) ;;
+    *) exit 1 ;;
+esac
+for output do :; done
+printf 'prepared stereo' > "$output"
+printf 'out_time_us=120000000\nprogress=end\n'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&encoder, fs::Permissions::from_mode(0o700)).unwrap();
+        let (address, receiver) = receiver(receiver_mode, Arc::new(AtomicBool::new(false))).await;
+        let mut request = CastRequest::new(source);
+        let std::net::IpAddr::V4(ip) = address.ip() else {
+            unreachable!("loopback fixture uses IPv4");
+        };
+        request.target = Some(Target::Device(werp_core::discovery::Device {
+            id: "local-test".into(),
+            name: "Loopback".into(),
+            model: "DIW7022".into(),
+            addresses: vec![ip],
+            port: address.port(),
+            capabilities: Some(1),
+        }));
+        request.mode = cast_mode;
+        request.probe.executable = probe;
+        request.ffmpeg = encoder;
+        request.inhibit_sleep = false;
+        request.save_position = false;
+        request.start_position = 0.5;
+        request.cache.enabled = false;
+        request.transcode.directory = Some(dir.path().join("prep"));
+        request.subtitles = werp_core::subtitles::Request::External(subtitle);
+        request.subtitle_offset_directory = Some(dir.path().join("offsets"));
+        let (progress, updates) = watch::channel(SessionState::default());
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            session::run(request, progress, &CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+        if let Some(expected) = expected_error {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected), "{receiver_mode:?}: {error}");
+        } else {
+            result.unwrap();
+        }
+        let log = receiver.await.unwrap();
+        assert_eq!(log.load_positions, vec![0.5; loads]);
+        assert_eq!(log.track_commands, tracks);
+        assert!(log.stops.is_empty());
+        let retried = cast_mode == PlaybackMode::Auto && receiver_mode != Mode::Complete;
+        assert_eq!(
+            updates
+                .borrow()
+                .notices
+                .iter()
+                .filter(|notice| notice.contains("Converting surround AAC"))
+                .count(),
+            usize::from(retried)
+        );
+        if log.loads == 2 {
+            assert_eq!(log.video, b"prepared stereo");
+            assert_eq!(log.subtitle_snapshots.len(), 2);
+            assert_eq!(log.subtitle_snapshots[0], log.subtitle_snapshots[1]);
+            assert_ne!(log.subtitle_urls[0], log.subtitle_urls[1]);
+        } else {
+            assert_eq!(log.video, b"original surround");
+        }
+        if retried {
+            assert!(
+                fs::read_dir(dir.path().join("prep"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
+    }
 }
 
 #[tokio::test]

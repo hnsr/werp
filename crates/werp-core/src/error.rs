@@ -12,6 +12,8 @@ pub enum WerpError {
     Subtitles(String),
     #[error("Cast operation failed: {0}")]
     Cast(String),
+    #[error("Cast operation failed: receiver response: {0}")]
+    CastMediaSessionMissing(serde_json::Value),
     #[error("device discovery failed: {0}")]
     Discovery(String),
     #[error("local media server failed: {0}")]

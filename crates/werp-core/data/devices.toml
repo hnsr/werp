@@ -18,6 +18,7 @@ limitations = [
 [devices.playback]
 allow_hevc = true
 allow_aac_surround = true
+retry_aac_surround_as_stereo = true
 h264_max_level = 42
 h264_max_fps = 50
 
@@ -41,6 +42,13 @@ status = "passed"
 path = "direct"
 format = "MP4; HEVC Main 10 Level 4.0, 10-bit 4:2:0 SDR, 1920x1080/23.976; six-channel AAC-LC"
 result = "User reported successful original-file playback and subsequently passed the short-clip batch."
+
+[[devices.observations]]
+id = "mp4-aac-surround-startup-error"
+status = "failed"
+path = "direct"
+format = "MP4; 48 kHz six-channel AAC-LC at 384 kb/s, tested with original HEVC Main 10 and replacement H.264 video"
+result = "One source audio track caused a startup playback error with either video codec. The original HEVC video played with replacement stereo AAC. Other six-channel AAC-LC tracks, including one near the same bitrate, have played."
 
 [[devices.observations]]
 id = "mp4-h264-level42-50fps"

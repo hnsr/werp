@@ -207,7 +207,7 @@ pub async fn run_controlled(
     let mut prepared = None;
     let mut prepared_media = None;
     let mut server = None;
-    let mut transport = None;
+    let mut transport: Option<CastSession> = None;
     let mut stopped_on_receiver = false;
     let mut resume = None;
     let mut completed_naturally = false;
@@ -280,7 +280,7 @@ pub async fn run_controlled(
             notice(&progress, "Image subtitles selected: burning into video requires full transcoding".into());
             Mode::Transcode
         } else { request.mode };
-        let plan = if request.force_direct {
+        let mut plan = if request.force_direct {
             notice(&progress, "Forced direct playback: compatibility checks bypassed; serving the original file without conversion or cache reuse. Receiver playback and colour correctness are unverified.".into());
             playback::Plan { mode: Mode::Direct, policy, reason: "forced original-file playback" }
         } else {
@@ -288,6 +288,14 @@ pub async fn run_controlled(
             notice(&progress, format!("Selected {:?} ({policy:?} profile): {}", plan.mode, plan.reason));
             plan
         };
+        let retry_aac_surround = request.profile == Profile::Auto
+            && mode == Mode::Auto
+            && !request.force_direct
+            && model.as_deref().and_then(|model| request.device_database.find(model))
+                .is_some_and(|device| device.playback.retry_aac_surround_as_stereo)
+            && info.streams.iter().any(|stream| stream.kind == "audio"
+                && stream.codec.as_deref() == Some("aac")
+                && stream.channels.is_some_and(|channels| channels > 2));
         if request.profile == Profile::Experimental {
             tracing::warn!("Experimental direct play/profile: receiver audio/video support is not guaranteed; check audible output and picture");
         }
@@ -311,281 +319,321 @@ pub async fn run_controlled(
             prepared.take().unwrap().close()?;
             notice(&progress, "Subtitle delay moves all captions before the start of the video".into());
         }
-        if let Some(mode) = plan.preparation() {
-            let mut options = request.transcode.clone();
-            options.mode = mode;
-            options.playback_policy = plan.policy;
-            options.bitmap_subtitle = bitmap_index;
-            options.subtitle_delay_ms = request.subtitle_delay_ms;
-            let label = match mode {
-                TranscodeMode::AudioVideo => "Transcoding",
-                TranscodeMode::AudioOnly => "Audio conversion",
-                TranscodeMode::Remux => "Remuxing",
-            };
-            progress.send_modify(|state| { state.preparation_operation = Some(label.into()); state.preparation_fraction = None; });
-            let mut last_percent = None;
-            prepared_media = Some(cache::prepare(
-                &info, &request.ffmpeg, &request.probe, &options, &request.cache, cancel,
-                |event| {
-                    let message = match event {
-                        cache::Event::Checking => Some("Checking prepared-file cache".into()),
-                        cache::Event::Reused(path) => { notice(&progress, format!("Reusing prepared file: {}", path.display())); None },
-                        cache::Event::Stored(path) => { notice(&progress, format!("Saved prepared file: {}", path.display())); None },
-                        cache::Event::Fallback(path) => { notice(&progress, format!("Source folder is not writable; using cache: {}", path.display())); None },
-                        cache::Event::Progress(update) => {
-                            progress.send_modify(|state| state.preparation_fraction = Some(update.fraction.clamp(0.0, 1.0)));
-                            let percent = (update.fraction * 100.0).floor() as u32;
-                            if last_percent == Some(percent) { None } else {
-                                last_percent = Some(percent);
-                                Some(format!("{label}: {percent}%"))
+        'attempt: loop {
+            let can_retry_audio = retry_aac_surround && plan.mode == Mode::Direct;
+            if let Some(mode) = plan.preparation() {
+                let mut options = request.transcode.clone();
+                options.mode = mode;
+                options.playback_policy = plan.policy;
+                options.bitmap_subtitle = bitmap_index;
+                options.subtitle_delay_ms = request.subtitle_delay_ms;
+                let label = match mode {
+                    TranscodeMode::AudioVideo => "Transcoding",
+                    TranscodeMode::AudioOnly => "Audio conversion",
+                    TranscodeMode::Remux => "Remuxing",
+                };
+                progress.send_modify(|state| { state.preparation_operation = Some(label.into()); state.preparation_fraction = None; });
+                let mut last_percent = None;
+                prepared_media = Some(cache::prepare(
+                    &info, &request.ffmpeg, &request.probe, &options, &request.cache, cancel,
+                    |event| {
+                        let message = match event {
+                            cache::Event::Checking => Some("Checking prepared-file cache".into()),
+                            cache::Event::Reused(path) => { notice(&progress, format!("Reusing prepared file: {}", path.display())); None },
+                            cache::Event::Stored(path) => { notice(&progress, format!("Saved prepared file: {}", path.display())); None },
+                            cache::Event::Fallback(path) => { notice(&progress, format!("Source folder is not writable; using cache: {}", path.display())); None },
+                            cache::Event::Progress(update) => {
+                                progress.send_modify(|state| state.preparation_fraction = Some(update.fraction.clamp(0.0, 1.0)));
+                                let percent = (update.fraction * 100.0).floor() as u32;
+                                if last_percent == Some(percent) { None } else {
+                                    last_percent = Some(percent);
+                                    Some(format!("{label}: {percent}%"))
+                                }
                             }
-                        }
-                    };
-                    if let Some(message) = message { report(&progress, Phase::Preparing, None, Some(message)); }
-                },
-            ).await?);
-        }
-        let media_path = prepared_media.as_ref().map_or(&info.path, |prepared| &prepared.info.path);
-        let content_type = if request.force_direct { info.content_type() } else { "video/mp4" };
-        let bind = match request.bind_address {
-            Some(ip) => ip,
-            None => address_toward(address).await?,
-        };
-        if !address.is_ipv4() {
-            return Err(WerpError::Cast(
-                "M2 currently supports IPv4 receivers only".into(),
-            ));
-        }
-        if bind.is_unspecified()
-            || !bind.is_ipv4()
-            || (bind.is_loopback() && !address.ip().is_loopback())
-        {
-            return Err(WerpError::Serve("--bind-address must be a local address the receiver can reach, not a wildcard or loopback address".into()));
-        }
-        if cancel.is_cancelled() {
-            return Err(WerpError::Cancelled);
-        }
-        server = Some(
-            MediaServer::start(
-                SocketAddr::new(bind, request.http_port),
-                media_path,
-                content_type,
-                prepared.as_ref().map(|s| s.path.as_path()),
-            )
-            .await?,
-        );
-        let serving = server.as_ref().unwrap();
-        report(
-            &progress,
-            Phase::Connecting,
-            None,
-            Some(format!("Connecting to {address}")),
-        );
-        transport = Some(CastSession::connect(address, cancel).await?);
-        let cast = transport.as_mut().unwrap();
-        report(
-            &progress,
-            Phase::Loading,
-            None,
-            Some("Starting receiver".into()),
-        );
-        cast.launch(cancel).await?;
-        let title = request
-            .file
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let mut current = cast
-            .load(
-                &serving.video_url,
-                content_type,
-                serving.subtitle_url.as_deref(),
-                &title,
-                start_position,
-                cancel,
-            )
-            .await
-            .map_err(|e| delivery_error(e, serving))?;
-        let mut last_active = Instant::now();
-        let mut reached_playable = false;
-        let mut offset_saved = false;
-        let mut loaded_at = Instant::now();
-        let mut active_subtitle_url = serving.subtitle_url.clone();
-        let mut active_subtitle_requests = serving.subtitle_requests.clone();
-        let mut active_subtitles = request.subtitles.clone();
-        let mut active_delay_ms = request.subtitle_delay_ms;
-        let mut tracks_enabled = false;
-        let mut subtitle_confirmed = active_subtitle_url.is_none();
-        let mut controls_open = true;
-        loop {
+                        };
+                        if let Some(message) = message { report(&progress, Phase::Preparing, None, Some(message)); }
+                    },
+                ).await?);
+            }
+            let media_path = prepared_media.as_ref().map_or(&info.path, |prepared| &prepared.info.path);
+            let content_type = if request.force_direct { info.content_type() } else { "video/mp4" };
+            let bind = match request.bind_address {
+                Some(ip) => ip,
+                None => address_toward(address).await?,
+            };
+            if !address.is_ipv4() {
+                return Err(WerpError::Cast(
+                    "M2 currently supports IPv4 receivers only".into(),
+                ));
+            }
+            if bind.is_unspecified()
+                || !bind.is_ipv4()
+                || (bind.is_loopback() && !address.ip().is_loopback())
+            {
+                return Err(WerpError::Serve("--bind-address must be a local address the receiver can reach, not a wildcard or loopback address".into()));
+            }
             if cancel.is_cancelled() {
                 return Err(WerpError::Cancelled);
             }
-            if serving.is_finished() {
-                return Err(WerpError::Serve(
-                    "media server exited during playback".into(),
-                ));
-            }
-            let mut phase = Phase::Loading;
-            if let Some(status) = &current {
-                if status.player_state != "IDLE" && active_subtitle_url.is_some() && !tracks_enabled {
-                    current = Some(
-                        cast.command("EDIT_TRACKS_INFO", json!({"activeTrackIds":[1]}), cancel)
-                            .await?,
-                    );
-                    tracks_enabled = true;
-                }
-                let status = current.as_ref().unwrap();
-                if matches!(status.player_state.as_str(), "PLAYING" | "PAUSED")
-                    && let Some(store) = &mut resume
-                { store.update(status.current_time); }
-                if status.active_track_ids.contains(&1) {
-                    subtitle_confirmed = true;
-                }
-                match (status.player_state.as_str(), status.idle_reason.as_deref()) {
-                    ("IDLE", Some("CANCELLED" | "RECEIVER_STOPPED")) => {
-                        stopped_on_receiver = true;
-                        return Ok(());
-                    }
-                    ("IDLE", Some("FINISHED")) => {
-                        if !subtitle_confirmed {
-                            return Err(WerpError::Subtitles(
-                                "receiver never confirmed the requested subtitle track".into(),
-                            ));
-                        }
-                        require_subtitle_fetch(active_subtitle_url.as_deref(), &active_subtitle_requests)?;
-                        completed_naturally = true;
-                        return Ok(());
-                    }
-                    ("IDLE", Some(reason)) => {
-                        return Err(delivery_error(
-                            WerpError::Cast(format!("playback ended: {reason}")),
-                            serving,
-                        ));
-                    }
-                    ("IDLE", None) => {}
-                    ("PLAYING", _) => {
-                        reached_playable = true;
-                        phase = Phase::Playing;
-                        last_active = Instant::now();
-                    }
-                    ("PAUSED", _) => {
-                        reached_playable = true;
-                        phase = Phase::Paused;
-                        last_active = Instant::now();
-                    }
-                    ("BUFFERING", _) => {
-                        phase = Phase::Buffering;
-                    }
-                    (state, _) => {
-                        return Err(WerpError::Cast(format!(
-                            "unknown receiver state {state:?}"
-                        )));
-                    }
-                }
-                if matches!(phase, Phase::Playing | Phase::Paused) && !subtitle_confirmed {
-                    return Err(WerpError::Subtitles(
-                        "receiver did not activate the requested subtitle track".into(),
-                    ));
-                }
-            }
-            if !offset_saved && matches!(phase, Phase::Playing | Phase::Paused) {
-                offset_saved = true;
-                if let Err(error) = crate::subtitle_offsets::save(&info, &active_subtitles, active_delay_ms, request.subtitle_offset_directory.as_deref()).await {
-                    tracing::warn!(%error, "Could not save subtitle offset; casting continues");
-                    notice(&progress, format!("Could not save subtitle offset: {error}"));
-                }
-            }
-            if last_active.elapsed() > Duration::from_secs(30) {
-                return Err(delivery_error(
-                    WerpError::Cast(if reached_playable {
-                        format!("receiver stopped reporting playable media for 30 seconds (last state: {}, position: {:.3}s); retry with --verbose for receiver and HTTP diagnostics",
-                            current.as_ref().map_or("unavailable", |s| s.player_state.as_str()),
-                            current.as_ref().map_or(0.0, |s| s.current_time))
-                    } else {
-                        "receiver did not reach a playable state within 30 seconds".into()
-                    }),
-                    serving,
-                ));
-            }
-            if subtitle_confirmed && loaded_at.elapsed() > Duration::from_secs(10) {
-                require_subtitle_fetch(active_subtitle_url.as_deref(), &active_subtitle_requests)?;
-            }
+            server = Some(
+                MediaServer::start(
+                    SocketAddr::new(bind, request.http_port),
+                    media_path,
+                    content_type,
+                    prepared.as_ref().map(|s| s.path.as_path()),
+                )
+                .await?,
+            );
+            let serving = server.as_ref().unwrap();
             report(
                 &progress,
-                phase,
-                current.as_ref().map(|s| s.current_time),
+                Phase::Connecting,
                 None,
+                Some(format!("Connecting to {address}")),
             );
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(WerpError::Cancelled),
-                command = controls.recv(), if controls_open => {
-                    if let Some(command) = command {
-                        if let Control::SetSubtitles { subtitles: selection, delay_ms } = &command.command {
-                            if bitmap_index.is_some() {
-                                let _ = command.reply.send(Err("burned-in image subtitles cannot be changed during playback".into())); continue;
-                            }
-                            let mut replacement = match prepare_text_subtitles(&info, selection, &request, *delay_ms, cancel).await {
-                                Ok(value) => value,
-                                Err(WerpError::Cancelled) => return Err(WerpError::Cancelled),
-                                Err(error) => { let _ = command.reply.send(Err(error.to_string())); continue; }
-                            };
-                            let resource = if let Some(captions) = &replacement {
-                                match serving.register_subtitles(&captions.path).await {
-                                    Ok(resource) => Some(resource),
-                                    Err(error) => { let _ = command.reply.send(Err(error.to_string())); continue; }
-                                }
-                            } else { None };
-                            // Recheck ownership and position after extraction, since the
-                            // receiver keeps playing while the replacement is prepared.
-                            let status = match cast.status(cancel).await {
-                                Ok(Some(status)) if matches!(status.player_state.as_str(), "PLAYING" | "PAUSED" | "BUFFERING") => status,
-                                Ok(status) => {
-                                    if let Some(resource) = &resource { serving.unregister_subtitles(&resource.url); }
-                                    current = status;
-                                    let _ = command.reply.send(Err("receiver is no longer playing".into())); continue;
-                                }
-                                Err(error) => { let _ = command.reply.send(Err(error.to_string())); return Err(error); }
-                            };
-                            let url = resource.as_ref().map(|r| r.url.as_str());
-                            match cast.reload_subtitles(url, status.current_time, status.player_state != "PAUSED", cancel).await {
-                                Ok(status) => current = status,
-                                Err(error) => { let _ = command.reply.send(Err(error.to_string())); return Err(error); }
-                            }
-                            if let Some(old_url) = &active_subtitle_url { serving.unregister_subtitles(old_url); }
-                            if let Some(old) = prepared.take() { old.close()?; }
-                            prepared = replacement.take();
-                            active_subtitle_url = resource.as_ref().map(|r| r.url.clone());
-                            active_subtitle_requests = resource.map_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), |r| r.requests);
-                            active_subtitles = selection.clone(); active_delay_ms = *delay_ms;
-                            subtitle_confirmed = active_subtitle_url.is_none(); tracks_enabled = false;
-                            loaded_at = Instant::now(); last_active = loaded_at; offset_saved = false;
-                            let _ = command.reply.send(Ok(())); continue;
-                        }
-                        let (kind, extra) = match command.command {
-                            Control::SetSubtitles { .. } => unreachable!(),
-                            Control::Pause => ("PAUSE", json!({})),
-                            Control::Play => ("PLAY", json!({})),
-                            Control::Seek(position) => {
-                                if !position.is_finite() || position < 0.0 || info.duration_seconds.is_some_and(|d| position >= d) {
-                                    let _ = command.reply.send(Err("seek position is outside the video duration".into()));
-                                    continue;
-                                }
-                                ("SEEK", json!({"currentTime":position}))
-                            }
-                        };
-                        match cast.command(kind, extra, cancel).await {
-                            Ok(status) => { current = Some(status); let _ = command.reply.send(Ok(())); },
-                            Err(error) => { let _ = command.reply.send(Err(error.to_string())); return Err(error); },
-                        }
-                    } else { controls_open = false; }
-                }
-                status = cast.wait_for_status(Duration::from_secs(1), cancel) => {
-                    current = status.map_err(|e| delivery_error(e, serving))?;
-                }
+            if let Some(cast) = transport.as_ref() {
+                cast.check_idle_for_retry(cancel).await?;
+            } else {
+                transport = Some(CastSession::connect(address, cancel).await?);
+                report(
+                    &progress,
+                    Phase::Loading,
+                    None,
+                    Some("Starting receiver".into()),
+                );
+                transport.as_mut().unwrap().launch(cancel).await?;
             }
+            let cast = transport.as_mut().unwrap();
+            report(
+                &progress,
+                Phase::Loading,
+                None,
+                Some("Loading video".into()),
+            );
+            let title = request
+                .file
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let mut current = cast
+                .load(
+                    &serving.video_url,
+                    content_type,
+                    serving.subtitle_url.as_deref(),
+                    &title,
+                    start_position,
+                    cancel,
+                )
+                .await
+                .map_err(|e| delivery_error(e, serving))?;
+            let mut last_active = Instant::now();
+            let mut reached_playable = false;
+            let mut offset_saved = false;
+            let mut loaded_at = Instant::now();
+            let mut active_subtitle_url = serving.subtitle_url.clone();
+            let mut active_subtitle_requests = serving.subtitle_requests.clone();
+            let mut active_subtitles = request.subtitles.clone();
+            let mut active_delay_ms = request.subtitle_delay_ms;
+            let mut tracks_enabled = false;
+            let mut subtitle_confirmed = active_subtitle_url.is_none();
+            let mut controls_open = true;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(WerpError::Cancelled);
+                }
+                if serving.is_finished() {
+                    return Err(WerpError::Serve(
+                        "media server exited during playback".into(),
+                    ));
+                }
+                let mut phase = Phase::Loading;
+                if let Some(status) = &current {
+                    // Wait for playable media on the initial attempt: a receiver
+                    // may discard a buffering session before accepting track edits.
+                    if status.player_state != "IDLE"
+                        && !(can_retry_audio && !reached_playable && status.player_state == "BUFFERING")
+                        && active_subtitle_url.is_some() && !tracks_enabled {
+                        let track_status = cast.command("EDIT_TRACKS_INFO", json!({"activeTrackIds":[1]}), cancel).await;
+                        current = Some(match track_status {
+                            Ok(status) => status,
+                            Err(error @ WerpError::CastMediaSessionMissing(_))
+                                if can_retry_audio && !reached_playable =>
+                            {
+                                // A receiver can report PLAYING before the decoder
+                                // fails. Confirm the playback error before retrying.
+                                match cast.status(cancel).await? {
+                                    Some(status) if status.player_state == "IDLE"
+                                        && status.idle_reason.as_deref() == Some("ERROR") => status,
+                                    _ => return Err(error),
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        });
+                        tracks_enabled = true;
+                    }
+                    let status = current.as_ref().unwrap();
+                    if matches!(status.player_state.as_str(), "PLAYING" | "PAUSED")
+                        && let Some(store) = &mut resume
+                    { store.update(status.current_time); }
+                    if status.active_track_ids.contains(&1) {
+                        subtitle_confirmed = true;
+                    }
+                    match (status.player_state.as_str(), status.idle_reason.as_deref()) {
+                        ("IDLE", Some("CANCELLED" | "RECEIVER_STOPPED")) => {
+                            stopped_on_receiver = true;
+                            return Ok(());
+                        }
+                        ("IDLE", Some("FINISHED")) => {
+                            if !subtitle_confirmed {
+                                return Err(WerpError::Subtitles(
+                                    "receiver never confirmed the requested subtitle track".into(),
+                                ));
+                            }
+                            require_subtitle_fetch(active_subtitle_url.as_deref(), &active_subtitle_requests)?;
+                            completed_naturally = true;
+                            return Ok(());
+                        }
+                        ("IDLE", Some("ERROR"))
+                            if can_retry_audio && !reached_playable
+                                && serving.video_requests.load(Ordering::Relaxed) > 0 =>
+                        {
+                            plan = playback::select(&info, Mode::Audio, policy)?;
+                            let message = "Receiver reported a startup playback error. Converting surround AAC to stereo and retrying.";
+                            notice(&progress, message.into());
+                            report(&progress, Phase::Preparing, None, Some(message.into()));
+                            server.take().unwrap().shutdown().await?;
+                            continue 'attempt;
+                        }
+                        ("IDLE", Some(reason)) => {
+                            return Err(delivery_error(
+                                WerpError::Cast(format!("playback ended: {reason}")),
+                                serving,
+                            ));
+                        }
+                        ("IDLE", None) => {}
+                        ("PLAYING", _) => {
+                            reached_playable = true;
+                            phase = Phase::Playing;
+                            last_active = Instant::now();
+                        }
+                        ("PAUSED", _) => {
+                            reached_playable = true;
+                            phase = Phase::Paused;
+                            last_active = Instant::now();
+                        }
+                        ("BUFFERING", _) => {
+                            phase = Phase::Buffering;
+                        }
+                        (state, _) => {
+                            return Err(WerpError::Cast(format!(
+                                "unknown receiver state {state:?}"
+                            )));
+                        }
+                    }
+                    if matches!(phase, Phase::Playing | Phase::Paused) && !subtitle_confirmed {
+                        return Err(WerpError::Subtitles(
+                            "receiver did not activate the requested subtitle track".into(),
+                        ));
+                    }
+                }
+                if !offset_saved && matches!(phase, Phase::Playing | Phase::Paused) {
+                    offset_saved = true;
+                    if let Err(error) = crate::subtitle_offsets::save(&info, &active_subtitles, active_delay_ms, request.subtitle_offset_directory.as_deref()).await {
+                        tracing::warn!(%error, "Could not save subtitle offset; casting continues");
+                        notice(&progress, format!("Could not save subtitle offset: {error}"));
+                    }
+                }
+                if last_active.elapsed() > Duration::from_secs(30) {
+                    return Err(delivery_error(
+                        WerpError::Cast(if reached_playable {
+                            format!("receiver stopped reporting playable media for 30 seconds (last state: {}, position: {:.3}s); retry with --verbose for receiver and HTTP diagnostics",
+                                current.as_ref().map_or("unavailable", |s| s.player_state.as_str()),
+                                current.as_ref().map_or(0.0, |s| s.current_time))
+                        } else {
+                            "receiver did not reach a playable state within 30 seconds".into()
+                        }),
+                        serving,
+                    ));
+                }
+                if subtitle_confirmed && loaded_at.elapsed() > Duration::from_secs(10) {
+                    require_subtitle_fetch(active_subtitle_url.as_deref(), &active_subtitle_requests)?;
+                }
+                report(
+                    &progress,
+                    phase,
+                    current.as_ref().map(|s| s.current_time),
+                    None,
+                );
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(WerpError::Cancelled),
+                    command = controls.recv(), if controls_open => {
+                        if let Some(command) = command {
+                            if let Control::SetSubtitles { subtitles: selection, delay_ms } = &command.command {
+                                if bitmap_index.is_some() {
+                                    let _ = command.reply.send(Err("burned-in image subtitles cannot be changed during playback".into())); continue;
+                                }
+                                let mut replacement = match prepare_text_subtitles(&info, selection, &request, *delay_ms, cancel).await {
+                                    Ok(value) => value,
+                                    Err(WerpError::Cancelled) => return Err(WerpError::Cancelled),
+                                    Err(error) => { let _ = command.reply.send(Err(error.to_string())); continue; }
+                                };
+                                let resource = if let Some(captions) = &replacement {
+                                    match serving.register_subtitles(&captions.path).await {
+                                        Ok(resource) => Some(resource),
+                                        Err(error) => { let _ = command.reply.send(Err(error.to_string())); continue; }
+                                    }
+                                } else { None };
+                                // Recheck ownership and position after extraction, since the
+                                // receiver keeps playing while the replacement is prepared.
+                                let status = match cast.status(cancel).await {
+                                    Ok(Some(status)) if matches!(status.player_state.as_str(), "PLAYING" | "PAUSED" | "BUFFERING") => status,
+                                    Ok(status) => {
+                                        if let Some(resource) = &resource { serving.unregister_subtitles(&resource.url); }
+                                        current = status;
+                                        let _ = command.reply.send(Err("receiver is no longer playing".into())); continue;
+                                    }
+                                    Err(error) => { let _ = command.reply.send(Err(error.to_string())); return Err(error); }
+                                };
+                                let url = resource.as_ref().map(|r| r.url.as_str());
+                                match cast.reload_subtitles(url, status.current_time, status.player_state != "PAUSED", cancel).await {
+                                    Ok(status) => current = status,
+                                    Err(error) => { let _ = command.reply.send(Err(error.to_string())); return Err(error); }
+                                }
+                                if let Some(old_url) = &active_subtitle_url { serving.unregister_subtitles(old_url); }
+                                if let Some(old) = prepared.take() { old.close()?; }
+                                prepared = replacement.take();
+                                active_subtitle_url = resource.as_ref().map(|r| r.url.clone());
+                                active_subtitle_requests = resource.map_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), |r| r.requests);
+                                active_subtitles = selection.clone(); active_delay_ms = *delay_ms;
+                                subtitle_confirmed = active_subtitle_url.is_none(); tracks_enabled = false;
+                                loaded_at = Instant::now(); last_active = loaded_at; offset_saved = false;
+                                let _ = command.reply.send(Ok(())); continue;
+                            }
+                            let (kind, extra) = match command.command {
+                                Control::SetSubtitles { .. } => unreachable!(),
+                                Control::Pause => ("PAUSE", json!({})),
+                                Control::Play => ("PLAY", json!({})),
+                                Control::Seek(position) => {
+                                    if !position.is_finite() || position < 0.0 || info.duration_seconds.is_some_and(|d| position >= d) {
+                                        let _ = command.reply.send(Err("seek position is outside the video duration".into()));
+                                        continue;
+                                    }
+                                    ("SEEK", json!({"currentTime":position}))
+                                }
+                            };
+                            match cast.command(kind, extra, cancel).await {
+                                Ok(status) => { current = Some(status); let _ = command.reply.send(Ok(())); },
+                                Err(error) => { let _ = command.reply.send(Err(error.to_string())); return Err(error); },
+                            }
+                        } else { controls_open = false; }
+                    }
+                    status = cast.wait_for_status(Duration::from_secs(1), cancel) => {
+                        current = status.map_err(|e| delivery_error(e, serving))?;
+                    }
+                }
 
+            }
         }
     }.await;
 

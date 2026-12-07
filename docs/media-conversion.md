@@ -18,8 +18,10 @@ Automatic mode inspects the source and selects the first suitable path:
 
 Preparation produces a complete faststart MP4 before playback, keeping HTTP
 seeking and reuse straightforward. There is no live encoding. The receiver app
-launches only after media and subtitles are ready; a failed cast does not trigger
-an automatic retry with different encoding.
+launches once the initial media and subtitles are ready. A model can opt into a
+[stereo AAC retry](device-compatibility.md#matching-and-precedence) after a
+direct-play startup error. The retry prepares audio while keeping the receiver
+connection open.
 
 CLI `--mode direct|remux|audio|transcode` requires that path or fails if its
 constraints cannot be met. `--mode auto` is the default.

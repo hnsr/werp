@@ -21,7 +21,9 @@ H.264/stereo AAC.
 
 Rules work within the existing [media conversion](media-conversion.md) constraints;
 they cannot enable arbitrary codecs or bypass Dolby Vision, metadata or track-selection
-guards. Failed playback does not trigger a blind retry with encoding.
+guards. The KPN DIW7022 retries a direct cast once with stereo AAC when the
+receiver reports a startup playback error after requesting video with
+multichannel AAC-LC. The retry copies the video and uses the same receiver app.
 
 ## User overrides
 
@@ -72,6 +74,7 @@ Under `[devices.playback]`:
 | --- | --- | --- | --- |
 | `allow_hevc` | Boolean | Allow bounded HEVC Main/Main 10 direct/copy paths. | `false` |
 | `allow_aac_surround` | Boolean | Allow copying AAC-LC with up to six channels. | `false` |
+| `retry_aac_surround_as_stereo` | Boolean | In automatic mode and profile, retry an eligible direct cast once with stereo AAC after a receiver startup error. | `false` |
 | `h264_max_level` | `41` or `42` | Highest H.264 level admitted for direct/copy paths (4.1 or 4.2). | `41` |
 | `h264_max_fps` | `30`, `50` or `60` | Highest H.264 frame rate admitted for direct/copy paths. | `30` |
 

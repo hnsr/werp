@@ -248,6 +248,41 @@ impl CastSession {
         self.wait_for_status(Duration::ZERO, cancel).await
     }
 
+    /// Keep a startup retry on the same receiver app and leave other playback alone.
+    pub(crate) async fn check_idle_for_retry(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(), WerpError> {
+        let app = self
+            .app
+            .as_ref()
+            .ok_or_else(|| WerpError::Cast("receiver has not launched".into()))?;
+        if self.receiver_app_ended(cancel).await? {
+            return Err(WerpError::Cast(
+                "receiver app changed before audio retry".into(),
+            ));
+        }
+        let response = self
+            .request(
+                MEDIA,
+                &app.transport_id,
+                json!({"type":"GET_STATUS"}),
+                cancel,
+            )
+            .await?;
+        let idle = response["status"].as_array().is_some_and(|statuses| {
+            statuses
+                .iter()
+                .all(|status| status["playerState"] == "IDLE")
+        });
+        if !idle {
+            return Err(WerpError::Cast(
+                "receiver is no longer idle for audio retry".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Consume terminal broadcasts while waiting for the next poll and its reply.
     /// A receiver may broadcast FINISHED only once, then return an empty status.
     pub async fn wait_for_status(
@@ -551,6 +586,9 @@ fn cast_error(error: oxicast::Error) -> WerpError {
 fn check_response(response: &Value) -> Result<(), WerpError> {
     match response.get("type").and_then(Value::as_str) {
         Some("MEDIA_STATUS" | "RECEIVER_STATUS") => Ok(()),
+        Some("INVALID_REQUEST") if response["reason"] == "INVALID_MEDIA_SESSION_ID" => {
+            Err(WerpError::CastMediaSessionMissing(response.clone()))
+        }
         _ => Err(WerpError::Cast(format!("receiver response: {response}"))),
     }
 }
